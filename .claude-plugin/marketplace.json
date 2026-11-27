@@ -1,0 +1,5 @@
+{
+  "name": "turn-diff",
+  "owner": { "name": "zhu0823" },
+  "plugins": [{ "name": "turn-diff", "source": "./" }]
+}

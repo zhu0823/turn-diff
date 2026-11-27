@@ -1,0 +1,9 @@
+{
+  "name": "turn-diff",
+  "version": "0.1.0",
+  "description": "按轮记录每次对话产生的文件变更，并在面板里用 git diff 样式显示",
+  "author": { "name": "zhu0823" },
+  "license": "MIT",
+  "repository": "https://github.com/zhu0823/turn-diff",
+  "types": "./types/index.d.ts"
+}
