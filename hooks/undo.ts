@@ -218,7 +218,13 @@ export const turnOne = (
 }
 
 /** One hunk an undo or redo covers, and how it came out. */
-export type Step = { segment: number; hunk: number; verdict: Verdict }
+export type Step = {
+  segment: number
+  hunk: number
+  verdict: Verdict
+  /** The sheet as a hunk that could not go met it: what `holder` starts from. */
+  met?: Sheet
+}
 
 /** The hunks of `file` that `scope` covers, as `[segment, hunk]`, in file order. */
 const covered = (
@@ -270,10 +276,13 @@ export const turnFile = (
       return { segment, hunk, verdict: 'unread' }
     }
 
-    const turned = turnOne(sheet, part, held, way, isLone)
+    const met = sheet
+    const turned = turnOne(met, part, held, way, isLone)
     sheet = turned.sheet
 
-    return { segment, hunk, verdict: turned.verdict }
+    return turned.verdict === 'done' || turned.verdict === 'same'
+      ? { segment, hunk, verdict: turned.verdict }
+      : { segment, hunk, verdict: turned.verdict, met }
   })
 
   return { sheet, steps }
@@ -355,77 +364,88 @@ export const marked = (
   )
 
 /**
- * The title of the first change made to `path` after the hunks an undo of
- * `scope` covers that still stands: what most likely holds a blocked undo.
- * `titleOf` names a turn; a later call of the same turn is named by number.
+ * The change to name for a hunk of `path` an undo or redo of `scope` could not
+ * turn: the one that, turned first, lets the hunk through. An undo tries the
+ * changes made after it that still stand, the newest first; a redo the undone
+ * ones made before it, the oldest first, each on top of the last. With none
+ * that does, the lines were changed some other way and nothing is named.
+ * `titleOf` names a turn; a call of the same turn is named by its number.
  */
-export const laterOn = (
+export const holder = (
   turns: readonly TurnDiffTurn[],
   scope: TurnDiffScope,
   path: string,
-  segment: number,
+  step: Step,
+  way: TurnDiffWay,
   titleOf: (turn: TurnDiffTurn) => string,
 ): string | undefined => {
   const at = turns.findIndex(turn => turn.id === scope.turnId)
   const own = turns[at]?.files.find(file => file.path === path)
-  const stands = (file: TurnDiffFile, from: number): number =>
-    file.segments.findIndex(
-      (one, index) =>
-        index >= from &&
-        one.fixed === undefined &&
-        one.undone.length < partsOf(one.patch).length,
-    )
+  const held = own?.segments[step.segment]
+  const parts = held === undefined ? [] : partsOf(held.patch)
+  const part = parts[step.hunk]
 
-  if (own !== undefined) {
-    const next = stands(own, segment + 1)
-
-    if (next !== -1) {
-      return `本轮第 ${next + 1} 次修改`
-    }
+  if (
+    own === undefined ||
+    held === undefined ||
+    part === undefined ||
+    step.met === undefined
+  ) {
+    return undefined
   }
 
-  for (const turn of turns.slice(at + 1)) {
+  type Other = { file: TurnDiffFile; segment: number; title: string }
+  const inTurn = (turn: TurnDiffTurn): Other[] => {
     const file = turn.files.find(one => one.path === path)
 
-    if (file !== undefined && stands(file, 0) !== -1) {
-      return `「${titleOf(turn)}」`
-    }
+    return file === undefined
+      ? []
+      : file.segments.map((_, segment) => ({
+          file,
+          segment,
+          title: `「${titleOf(turn)}」`,
+        }))
   }
+  const inOwn = (isWanted: (segment: number) => boolean): Other[] =>
+    own.segments.flatMap((_, segment) =>
+      isWanted(segment)
+        ? [{ file: own, segment, title: `本轮第 ${segment + 1} 次修改` }]
+        : [],
+    )
+  // In the order they must be turned: as the changes were laid, or back.
+  const others =
+    way === 'undo'
+      ? [
+          ...inOwn(segment => segment > step.segment),
+          ...turns.slice(at + 1).flatMap(inTurn),
+        ].reverse()
+      : [
+          ...turns.slice(0, Math.max(0, at)).flatMap(inTurn),
+          ...inOwn(segment => segment < step.segment),
+        ]
+  let sheet = step.met
 
-  return undefined
-}
-
-/**
- * The nearest change made to `path` before the hunks a redo of `scope` covers
- * that is undone: what a blocked redo most likely rests on.
- */
-export const earlierOff = (
-  turns: readonly TurnDiffTurn[],
-  scope: TurnDiffScope,
-  path: string,
-  segment: number,
-  titleOf: (turn: TurnDiffTurn) => string,
-): string | undefined => {
-  const at = turns.findIndex(turn => turn.id === scope.turnId)
-  const own = turns[at]?.files.find(file => file.path === path)
-  const isOff = (file: TurnDiffFile, before: number): number =>
-    file.segments.findLastIndex(
-      (one, index) => index < before && one.undone.length > 0,
+  for (const other of others) {
+    const turned = turnFile(
+      other.file,
+      { turnId: '', segment: other.segment },
+      way,
+      sheet,
     )
 
-  if (own !== undefined) {
-    const last = isOff(own, segment)
-
-    if (last !== -1) {
-      return `本轮第 ${last + 1} 次修改`
+    // One that changes nothing on the sheet cannot be what holds the hunk.
+    if (
+      turned.sheet === undefined ||
+      !turned.steps.some(one => one.verdict === 'done')
+    ) {
+      continue
     }
-  }
 
-  for (const turn of turns.slice(0, Math.max(0, at)).reverse()) {
-    const file = turn.files.find(one => one.path === path)
+    sheet = turned.sheet
+    const { verdict } = turnOne(sheet, part, held, way, parts.length === 1)
 
-    if (file !== undefined && isOff(file, file.segments.length) !== -1) {
-      return `「${titleOf(turn)}」`
+    if (verdict === 'done' || verdict === 'same') {
+      return other.title
     }
   }
 

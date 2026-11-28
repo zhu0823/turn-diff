@@ -27,9 +27,8 @@ import {
 } from './diff'
 import type { Block, Step } from './undo'
 import {
-  earlierOff,
   filesIn,
-  laterOn,
+  holder,
   marked,
   sheetOf,
   tally,
@@ -417,13 +416,7 @@ const heldOf = (
         continue
       }
 
-      const other = (way === 'undo' ? laterOn : earlierOff)(
-        list,
-        scope,
-        file.path,
-        step.segment,
-        titleOf,
-      )
+      const other = holder(list, scope, file.path, step, way, titleOf)
       const why = whyOf(
         step.verdict as Block,
         way,
@@ -647,7 +640,10 @@ const confirm = async ($: Dollar): Promise<void> => {
 
     const { changed, left } = await perform($, planned, ask, ask.way)
     $.ui.toast(
-      `已${VERB[ask.way]} ${changed} 块改动${left > 0 ? `，${left} 块保持不变` : ''}`,
+      // Nothing written: the disk already read as wanted, only marks moved.
+      changed === 0 && left === 0
+        ? `文件已是${VERB[ask.way]}后的内容，只更新了 ${ask.same} 块的标记`
+        : `已${VERB[ask.way]} ${changed} 块改动${left > 0 ? `，${left} 块保持不变` : ''}`,
     )
   } finally {
     isTurning = false

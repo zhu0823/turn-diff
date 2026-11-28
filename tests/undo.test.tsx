@@ -311,6 +311,43 @@ test('turns that changed the same lines are undone newest first, put back oldest
   await ui.unmount()
 })
 
+test('a hunk changed by hand is not blamed on a later change elsewhere in the file', async ($, on) => {
+  const w = world(on)
+  w.files.set(A, body())
+  await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
+  await begin($, 't1', '第一轮')
+  await edit($, w, A, { 2: 'A2' })
+  await edit($, w, A, { 12: 'A12' })
+  await $.turn.complete({ ...END, turnId: 't1' })
+  // Later changes to the same file, none of them near line 2.
+  await begin($, 't2', '第二轮')
+  await edit($, w, A, { 18: 'B18' })
+  await $.turn.complete({ ...END, turnId: 't2' })
+  w.files.set(A, body({ 2: 'HAND', 12: 'A12', 18: 'B18' }))
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'prev' })
+  await ui.press({ key: 'undo-seg-0-0' })
+  // Undoing what came later would not bring the line back: nothing is named.
+  expect((await ui.find({ type: 'Text', text: /^· .*：/ }))?.text).toBe(
+    '· src/a.ts：这里的内容已被改动（手动或其他程序），找不到原改动',
+  )
+  await ui.press({ key: 'cancel' })
+  expect(w.files.get(A)).toBe(body({ 2: 'HAND', 12: 'A12', 18: 'B18' }))
+
+  // A later change that is in the way is still the one named.
+  w.files.set(A, body({ 2: 'A2', 12: 'A12', 18: 'B18' }))
+  await begin($, 't3', '第三轮')
+  await edit($, w, A, { 12: 'C12' })
+  await $.turn.complete({ ...END, turnId: 't3' })
+  // The pane stays on the first turn, where it was left.
+  await ui.press({ key: 'undo-seg-0-1' })
+  expect((await ui.find({ type: 'Text', text: /^· .*：/ }))?.text).toBe(
+    '· src/a.ts：之后「第三轮」又改了这里，请先撤回后者',
+  )
+  await ui.unmount()
+})
+
 test('a hunk is found where it moved to, and left alone once its lines were changed', async ($, on) => {
   const w = world(on)
   w.files.set(A, body())
@@ -345,6 +382,7 @@ test('a hunk is found where it moved to, and left alone once its lines were chan
   )
   await ui.press({ key: 'confirm' })
   expect(w.writes).toHaveLength(0)
+  expect(w.toasts.at(-1)).toBe('文件已是重新应用后的内容，只更新了 1 块的标记')
   expect(await has(ui, 'undo-turn')).toBe(true)
   expect(await has(ui, 'redo-turn')).toBe(false)
 
