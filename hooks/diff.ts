@@ -1,4 +1,9 @@
-import type { TurnDiffFile, TurnDiffStatus, TurnDiffTurn } from '../types'
+import type {
+  TurnDiffFile,
+  TurnDiffSegment,
+  TurnDiffStatus,
+  TurnDiffTurn,
+} from '../types'
 
 /** One tool call's change to one file, before it is merged into a turn. */
 export type Change = {
@@ -8,6 +13,10 @@ export type Change = {
   additions: number
   deletions: number
   isCut: boolean
+  /** Why the change cannot be undone, as a segment keeps it. */
+  fixed?: 'cut' | 'cell'
+  /** The file's lines ended in CRLF, which the patch does not keep. */
+  isCrlf?: true
 }
 
 export type Captured = { changes: Change[]; notes: string[] }
@@ -103,12 +112,16 @@ const header = (hunk: Hunk, lines: readonly string[]): string => {
 /** Hunks as unified-diff text, cut at a line once `MAX_PATCH` is reached. */
 export const toPatch = (
   hunks: readonly Hunk[],
-): Pick<Change, 'patch' | 'additions' | 'deletions' | 'isCut'> => {
+): Pick<Change, 'patch' | 'additions' | 'deletions' | 'isCut'> & {
+  hasCr: boolean
+} => {
   const parts: string[] = []
   let size = 0
   let additions = 0
   let deletions = 0
   let isCut = false
+
+  const hasCr = hunks.some(hunk => hunk.lines.some(line => line.endsWith('\r')))
 
   for (const hunk of hunks) {
     const lines = hunk.lines.map(clean)
@@ -136,14 +149,28 @@ export const toPatch = (
     }
   }
 
-  return { patch: parts.join('\n'), additions, deletions, isCut }
+  return { patch: parts.join('\n'), additions, deletions, isCut, hasCr }
 }
 
 const change = (
   path: string,
   status: TurnDiffStatus,
   hunks: readonly Hunk[],
-): Change => ({ path: oneLine(path), status, ...toPatch(hunks) })
+  /** The text the hunks were told from, when the caller has it. */
+  text = '',
+): Change => {
+  const { hasCr, ...patched } = toPatch(hunks)
+
+  return {
+    path: oneLine(path),
+    status,
+    ...patched,
+    ...(hasCr || text.includes('\r\n') ? { isCrlf: true as const } : {}),
+    // Past the cut the change is not known: undoing the part kept would
+    // leave the file half way between two states.
+    ...(patched.isCut ? { fixed: 'cut' as const } : {}),
+  }
+}
 
 export const NONE: Captured = { changes: [], notes: [] }
 
@@ -292,11 +319,16 @@ export const drift = (
   if (now === undefined) {
     return file.status === 'deleted'
       ? undefined
-      : change(file.path, 'deleted', was === undefined ? [] : lineDiff(was, ''))
+      : change(
+          file.path,
+          'deleted',
+          was === undefined ? [] : lineDiff(was, ''),
+          was,
+        )
   }
 
   if (file.status === 'deleted') {
-    return change(file.path, 'added', lineDiff('', now))
+    return change(file.path, 'added', lineDiff('', now), now)
   }
 
   const hunks = was === undefined ? [] : lineDiff(was, now)
@@ -330,7 +362,7 @@ const fromWrite = (input: Rec, result: Rec): Captured => {
   if (result.type === 'create') {
     const hunks = patched.length > 0 ? patched : replaceHunk('', content)
 
-    return { changes: [change(path, 'added', hunks)], notes: [] }
+    return { changes: [change(path, 'added', hunks, content)], notes: [] }
   }
 
   if (patched.length > 0) {
@@ -360,9 +392,14 @@ const fromNotebook = (input: Rec, result: Rec): Captured => {
     str(result.new_source) ?? '',
   )
 
+  // A cell's source is not the file's own lines: the notebook holds it as
+  // JSON, so the hunk shows the change and cannot be put back by it.
   return hunks.length === 0
     ? NONE
-    : { changes: [change(path, 'modified', hunks)], notes: [] }
+    : {
+        changes: [{ ...change(path, 'modified', hunks), fixed: 'cell' }],
+        notes: [],
+      }
 }
 
 const fromBash = (result: Rec, isReadOnly: boolean): Captured => {
@@ -453,7 +490,16 @@ export const capture = (
 }
 
 const sizeOf = (file: TurnDiffFile): number =>
-  file.patches.reduce((size, patch) => size + patch.length, 0)
+  file.segments.reduce((size, segment) => size + segment.patch.length, 0)
+
+const segmentOf = (one: Change): TurnDiffSegment => ({
+  patch: one.patch,
+  kind: one.status,
+  ...(one.fixed === undefined ? {} : { fixed: one.fixed }),
+  // Only a file made anew has no line ends of its own to go by.
+  ...(one.isCrlf === true && one.status !== 'modified' ? { isCrlf: true } : {}),
+  undone: [],
+})
 
 /** Whether `path` lies in the workspace: under the session's project root. */
 export const isInside = (path: string, root: string): boolean => {
@@ -522,7 +568,7 @@ const mergeOne = (
         status: one.status,
         additions: one.additions,
         deletions: one.deletions,
-        patches: one.patch === '' ? [] : [one.patch],
+        segments: one.patch === '' ? [] : [segmentOf(one)],
         isCut: one.isCut,
       },
     ]
@@ -534,8 +580,10 @@ const mergeOne = (
     status: statusAfter(held.status, one.status),
     additions: held.additions + one.additions,
     deletions: held.deletions + one.deletions,
-    patches:
-      one.patch !== '' && hasRoom ? [...held.patches, one.patch] : held.patches,
+    segments:
+      one.patch !== '' && hasRoom
+        ? [...held.segments, segmentOf(one)]
+        : held.segments,
     isCut: held.isCut || one.isCut || (one.patch !== '' && !hasRoom),
   }
 
@@ -572,6 +620,8 @@ export { sizeOf }
 /** One row of a patch as the pane draws it: a line, or the lines between hunks. */
 export type Row =
   | { kind: 'gap'; count: number }
+  /** Where a hunk starts: `index` is its place in the patch. */
+  | { kind: 'hunk'; index: number }
   | {
       kind: 'line'
       sign: ' ' | '+' | '-' | '\\'
@@ -586,7 +636,8 @@ const HEADER = /^@@ -(\d+),(\d+) \+(\d+),(\d+) @@/
 
 /**
  * A stored patch read back into rows, with a `gap` wherever old lines were
- * left out: before the first hunk and between two.
+ * left out: before the first hunk and between two, and a `hunk` row at the
+ * start of each.
  */
 export const rowsOf = (patch: string): Row[] => {
   const rows: Row[] = []
@@ -594,6 +645,7 @@ export const rowsOf = (patch: string): Row[] => {
   let now = 0
   // The last old line a hunk has covered so far.
   let covered = 0
+  let index = 0
 
   for (const line of patch.split('\n')) {
     const head = HEADER.exec(line)
@@ -607,6 +659,9 @@ export const rowsOf = (patch: string): Row[] => {
       if (first - covered - 1 > 0) {
         rows.push({ kind: 'gap', count: first - covered - 1 })
       }
+
+      rows.push({ kind: 'hunk', index })
+      index += 1
 
       old = first
       now = Number(head[4]) === 0 ? Number(head[3]) + 1 : Number(head[3])
@@ -633,4 +688,69 @@ export const rowsOf = (patch: string): Row[] => {
   }
 
   return rows
+}
+
+/** One hunk of a stored patch, as an undo or a redo reads it. */
+export type Part = {
+  /** The hunk's own text, header and lines, as the patch holds it. */
+  text: string
+  /** The first old line it covers, counted from 1; its first new line. */
+  oldAt: number
+  newAt: number
+  /** Its lines with their signs: ` `, `-` and `+` alone. */
+  lines: string[]
+  /** True when the old side, or the new, ends without a newline. */
+  isOldBare: boolean
+  isNewBare: boolean
+}
+
+/** The hunks of a stored patch, in order. */
+export const partsOf = (patch: string): Part[] => {
+  const parts: Part[] = []
+  let text: string[] = []
+  let part: Part | undefined
+  const close = () => {
+    if (part !== undefined) {
+      parts.push({ ...part, text: text.join('\n') })
+    }
+  }
+
+  for (const line of patch.split('\n')) {
+    const head = HEADER.exec(line)
+
+    if (head !== null) {
+      close()
+      text = [line]
+      part = {
+        text: '',
+        // A side with no lines names the line before it.
+        oldAt: Number(head[2]) === 0 ? Number(head[1]) + 1 : Number(head[1]),
+        newAt: Number(head[4]) === 0 ? Number(head[3]) + 1 : Number(head[3]),
+        lines: [],
+        isOldBare: false,
+        isNewBare: false,
+      }
+      continue
+    }
+
+    if (part === undefined) {
+      continue
+    }
+
+    text.push(line)
+    const sign = line[0]
+
+    if (sign === ' ' || sign === '-' || sign === '+') {
+      part.lines.push(line)
+    } else if (sign === '\\') {
+      // "No newline at end of file" speaks of the line above it.
+      const above = part.lines.at(-1)?.[0]
+      part.isOldBare ||= above !== '+'
+      part.isNewBare ||= above !== '-'
+    }
+  }
+
+  close()
+
+  return parts
 }
